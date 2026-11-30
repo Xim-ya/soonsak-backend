@@ -719,15 +719,30 @@ export class RegisterVideoUseCase {
         }
       }
 
+      let corroboratedByCredit = false;
       try {
         const credited = await this.matchDescriptionCredit(videoInfo.description) ??
           (matchConfidence <= 70 ? await this.matchCastCredit(videoInfo.title, videoInfo.description) : null);
         if (credited) {
+          corroboratedByCredit = true;
           selectedMatch = credited;
           matchConfidence = 90;
         }
       } catch (error) {
         this.logger.warn(`Description credit lookup failed: ${(error as Error).message}`);
+      }
+
+      if (selectedMatch && !corroboratedByCredit) {
+        const selected = selectedMatch;
+        const normalize = (name?: string) => name?.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+        const titleKey = normalize(selected.data.title || selected.data.name);
+        if (titleKey && allTmdbCandidates.some(other =>
+          other.type === selected.type && other.data.id !== selected.data.id &&
+          normalize(other.data.title || other.data.name) === titleKey)) {
+          selectedMatch = { ...selected, reviewReason: '같은 제목의 다른 판본이 있어요' };
+        } else if (/리메이크|\bremake\b/i.test(videoInfo.title)) {
+          selectedMatch = { ...selected, reviewReason: '리메이크 작품의 판본 확인 필요' };
+        }
       }
 
       if (!selectedMatch || selectedMatch.reviewReason || matchConfidence < 80 || !selectedMatch.data.posterPath) {
