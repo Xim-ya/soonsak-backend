@@ -72,6 +72,11 @@ export interface AIAnalysisResult {
  * AI 분석기 포트 (OpenAI 추상화)
  */
 export interface IAIAnalyzerPort {
+  identifyOriginalTitle(title: string, description: string): Promise<{
+    originalTitle: string;
+    mediaType: 'movie' | 'tv';
+  } | null>;
+
   /**
    * Phase 1: 직접 추출 (Simple Extraction)
    * 자막에서 명시적으로 언급된 제목만 추출

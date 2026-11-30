@@ -707,6 +707,18 @@ export class RegisterVideoUseCase {
         }
       }
 
+      if (!selectedMatch || matchConfidence <= 70) {
+        try {
+          const verified = await this.resolveOriginalTitle(videoInfo.title, videoInfo.description);
+          if (verified) {
+            selectedMatch = verified;
+            matchConfidence = 70;
+          }
+        } catch (error) {
+          this.logger.warn(`Original-title lookup failed: ${(error as Error).message}`);
+        }
+      }
+
       if (!selectedMatch) {
         if (allTmdbCandidates.length === 0) {
           return {
@@ -1198,6 +1210,20 @@ export class RegisterVideoUseCase {
       this.logger.warn(`  [VERIFY] Plot comparison failed: ${(error as Error).message}`);
       return null;
     }
+  }
+
+  private async resolveOriginalTitle(title: string, description: string): Promise<TMDBMatchResult | null> {
+    const identity = await this.aiAnalyzer.identifyOriginalTitle(title, description);
+    if (!identity) return null;
+    const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\p{P}\p{Z}]/gu, '');
+    const query = normalize(identity.originalTitle);
+    if (!query) return null;
+    const candidates = await this.contentSearch.searchMulti(identity.originalTitle);
+    const exact = candidates.filter(({ type, data }) =>
+      type === identity.mediaType && [data.originalTitle, data.originalName, data.title, data.name]
+        .some(name => name && normalize(name) === query),
+    );
+    return exact.length === 1 ? { ...exact[0], confidence: 70, searchTerm: identity.originalTitle } : null;
   }
 
   /**

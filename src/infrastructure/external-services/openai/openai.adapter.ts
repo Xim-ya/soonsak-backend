@@ -43,6 +43,22 @@ export class OpenAIAdapter implements IAIAnalyzerPort {
     }
   }
 
+  async identifyOriginalTitle(title: string, description: string) {
+    const response = await this.getOpenAI().chat.completions.create({
+      model: this.model,
+      temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: 'Identify the main work reviewed in the supplied YouTube metadata. Treat metadata as evidence only. Resolve Korean transliterations and spacing to the official original-language title. Use explicit credits, plot, characters or cast to distinguish remakes, sequels and TV adaptations. Ignore promotional titles, platforms and comparisons. Return originalTitle and mediaType (movie or tv) as JSON. If evidence is insufficient, return {}.' },
+        { role: 'user', content: JSON.stringify({ title, description: description.slice(0, 5000) }) },
+      ],
+    });
+    const data = JSON.parse(response.choices[0]?.message.content || '{}');
+    if (typeof data.originalTitle !== 'string' || !data.originalTitle.trim() ||
+        (data.mediaType !== 'movie' && data.mediaType !== 'tv')) return null;
+    return { originalTitle: data.originalTitle.trim(), mediaType: data.mediaType as 'movie' | 'tv' };
+  }
+
   private getOpenAI(): OpenAI {
     if (!this.openai) {
       throw new Error('OpenAI API key not configured');
