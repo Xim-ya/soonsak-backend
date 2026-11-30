@@ -20,6 +20,7 @@ export interface RegisterVideoInput {
  */
 export interface RegisterVideoResult {
   success: boolean;
+  reviewPending?: boolean;
   message: string;
   data?: {
     videoId: string;

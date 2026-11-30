@@ -15,6 +15,15 @@ export class SupabaseVideoRepository implements IVideoRepository {
 
   constructor(private readonly supabaseProvider: SupabaseClientProvider) {}
 
+  async queueMappingReview(input: Parameters<IVideoRepository['queueMappingReview']>[0]): Promise<void> {
+    const { error } = await this.supabaseProvider.getClient().from(SUPABASE_TABLES.VIDEOS)
+      .upsert({ id: input.id, title: input.title, channel_id: input.channelId, thumbnail_url: input.thumbnail,
+        runtime: input.runtime, includes_ending: input.includesEnding, uploaded_at: input.uploadedAt,
+        status: 'needs_review', mapping_review_reason: input.reason, is_primary: false },
+      { onConflict: 'id', ignoreDuplicates: true });
+    if (error) throw new Error(error.message);
+  }
+
   async exists(id: VideoId): Promise<boolean> {
     const { data, error } = await this.supabaseProvider.getClient()
       .from(SUPABASE_TABLES.VIDEOS)

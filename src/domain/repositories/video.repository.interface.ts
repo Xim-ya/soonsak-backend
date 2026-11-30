@@ -8,6 +8,9 @@ export interface IVideoRepository {
   /**
    * 비디오 ID로 존재 여부 확인
    */
+  queueMappingReview(input: { id: string; title: string; channelId: string | null; thumbnail: string;
+    runtime: number; includesEnding: boolean; uploadedAt: string; reason: string }): Promise<void>;
+
   exists(id: VideoId): Promise<boolean>;
 
   /**

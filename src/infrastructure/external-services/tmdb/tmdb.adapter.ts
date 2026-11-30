@@ -211,6 +211,25 @@ export class TMDBAdapter implements IContentSearchPort, OnModuleInit {
     );
   }
 
+  async searchSharedCast(names: string[], type: 'movie' | 'tv'): Promise<ContentMatchResult | null> {
+    if (new Set(names).size !== 2 || names.length !== 2) return null;
+    const credits = await Promise.all(names.map(async name => {
+      const people = await this.makeRequest<TMDBSearchResponse<{ id: number; name: string; known_for_department: string }>>(
+        '/search/person', { query: name },
+      );
+      const exact = people.results.filter(person => person.name === name && person.known_for_department === 'Acting');
+      if (people.total_pages > 1 || exact.length === 0 || exact.length > 4) return [];
+      const results = await Promise.all(exact.map(person => this.makeRequest<{ cast: Array<TMDBContentResultItem & { character?: string }> }>(
+        `/person/${person.id}/combined_credits`,
+      )));
+      return results.flatMap(result => result.cast).filter(item => item.media_type === type && item.character &&
+        !/self|본인|host|archive footage/i.test(item.character));
+    }));
+    const ids = new Set(credits[1].map(item => item.id));
+    const shared = new Map(credits[0].filter(item => ids.has(item.id)).map(item => [item.id, item]));
+    return shared.size === 1 ? { type, data: this.mapSearchResult([...shared.values()][0]) } : null;
+  }
+
   async searchMulti(query: string, year?: string): Promise<ContentMatchResult[]> {
     const candidates: ContentMatchResult[] = [];
 

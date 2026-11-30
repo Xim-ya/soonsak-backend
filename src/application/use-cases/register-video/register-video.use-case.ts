@@ -720,7 +720,8 @@ export class RegisterVideoUseCase {
       }
 
       try {
-        const credited = await this.matchDescriptionCredit(videoInfo.description);
+        const credited = await this.matchDescriptionCredit(videoInfo.description) ??
+          (matchConfidence <= 70 ? await this.matchCastCredit(videoInfo.title, videoInfo.description) : null);
         if (credited) {
           selectedMatch = credited;
           matchConfidence = 90;
@@ -729,18 +730,16 @@ export class RegisterVideoUseCase {
         this.logger.warn(`Description credit lookup failed: ${(error as Error).message}`);
       }
 
-      if (!selectedMatch) {
-        if (allTmdbCandidates.length === 0) {
-          return {
-            success: false,
-            message: MESSAGES.TMDB.MATCH_FAILED_NO_RESULTS,
-          };
-        }
-        this.logger.log(`  [RESULT] 매칭 실패 - 최소 점수 미달`);
-        return {
-          success: false,
-          message: 'TMDB 매칭 실패 - 충분한 유사도의 후보 없음',
-        };
+      if (!selectedMatch || selectedMatch.reviewReason || matchConfidence < 80 || !selectedMatch.data.posterPath) {
+        const channelId = videoInfo.channelId ? await this.getOrCreateChannelWithMetadata(
+          videoInfo.channelId, videoInfo.channelTitle) : null;
+        const reason = selectedMatch
+          ? `후보: ${selectedMatch.data.title || selectedMatch.data.name} (${selectedMatch.type}/${selectedMatch.data.id}), 점수 ${matchConfidence} ${selectedMatch.reviewReason ?? ''}`
+          : '작품을 식별할 근거가 부족해요';
+        await this.videoRepository.queueMappingReview({ id: videoId, title: videoInfo.title, channelId,
+          thumbnail: videoInfo.thumbnail, runtime: videoInfo.duration, includesEnding,
+          uploadedAt: videoInfo.publishedAt, reason });
+        return { success: true, message: '관리자 매핑 검토 대기', reviewPending: true };
       }
 
       const tmdbData = selectedMatch.data;
@@ -897,6 +896,7 @@ export class RegisterVideoUseCase {
     const expandedTitles = this.expandParenthesizedTitles(titles);
     let tmdbCandidates = await this.searchTMDBCandidatesParallel(expandedTitles.slice(0, 5));
 
+    let keywordFallback = false;
     // 검색 결과 0건이고 영어 제목인 경우, 고유명사 키워드로 재검색
     if (tmdbCandidates.length === 0) {
       const englishTitles = titles.filter((t) => /[A-Za-z]{3,}/.test(t));
@@ -913,12 +913,16 @@ export class RegisterVideoUseCase {
 
         if (allProperNouns.length > 0) {
           this.logger.log(`  [${pathPrefix}] No results, retrying with proper nouns: ${allProperNouns.join(', ')}`);
+          keywordFallback = true;
           tmdbCandidates = await this.searchTMDBCandidatesParallel(allProperNouns.slice(0, 3));
         }
       }
     }
 
     if (tmdbCandidates.length === 0) return null;
+    if (keywordFallback) {
+      tmdbCandidates = tmdbCandidates.map(candidate => ({ ...candidate, reviewReason: '부분 키워드만 일치' }));
+    }
 
     // 중복 제거하며 전체 목록에 추가
     for (const c of tmdbCandidates) {
@@ -1043,7 +1047,7 @@ export class RegisterVideoUseCase {
             });
             const selected = sortedByScore[0];
             this.logger.log(`  [MATCH] ${pathPrefix} mediaType+popularity → ${selected.data.title || selected.data.name} (id=${selected.data.id}, pop=${selected.data.popularity?.toFixed(1)})`);
-            return selected;
+            return { ...selected, reviewReason: '동명 후보를 인기도로만 구분' };
           }
         }
 
@@ -1078,7 +1082,7 @@ export class RegisterVideoUseCase {
           });
           const selected = sortedByScore[0];
           this.logger.log(`  [MATCH] ${pathPrefix} popularity fallback → ${selected.data.title || selected.data.name} (id=${selected.data.id}, pop=${selected.data.popularity?.toFixed(1)})`);
-          return selected;
+          return { ...selected, reviewReason: '동명 후보를 인기도로만 구분' };
         }
       }
     }
@@ -1220,6 +1224,16 @@ export class RegisterVideoUseCase {
       this.logger.warn(`  [VERIFY] Plot comparison failed: ${(error as Error).message}`);
       return null;
     }
+  }
+
+  private async matchCastCredit(title: string, description: string): Promise<TMDBMatchResult | null> {
+    const names = [...title.matchAll(/["“‘']([가-힣]{2,4})["”’']/gu)].map(match => match[1]);
+    if (names.length !== 2 || !names.every(name => description.includes('#' + name))) return null;
+    const movie = title.includes('영화');
+    const series = /드라마|시리즈/u.test(title);
+    if (movie === series) return null;
+    const match = await this.contentSearch.searchSharedCast(names, movie ? 'movie' : 'tv');
+    return match ? { ...match, confidence: 90 } : null;
   }
 
   /** Use the opening work credit, before recommendations and promotional footers. */

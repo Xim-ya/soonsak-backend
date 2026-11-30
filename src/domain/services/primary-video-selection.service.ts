@@ -43,6 +43,7 @@ export interface TMDBMatchResult {
   data: TMDBSearchResultData;
   confidence?: number;
   searchTerm?: string;
+  reviewReason?: string;
 }
 
 /**

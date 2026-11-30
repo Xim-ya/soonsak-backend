@@ -91,6 +91,8 @@ export interface IContentSearchPort {
   /**
    * 멀티 검색 (영화 + TV)
    */
+  searchSharedCast(names: string[], type: 'movie' | 'tv'): Promise<ContentMatchResult | null>;
+
   searchMulti(query: string, year?: string): Promise<ContentMatchResult[]>;
 
   /**
