@@ -719,6 +719,16 @@ export class RegisterVideoUseCase {
         }
       }
 
+      try {
+        const credited = await this.matchDescriptionCredit(videoInfo.description);
+        if (credited) {
+          selectedMatch = credited;
+          matchConfidence = 90;
+        }
+      } catch (error) {
+        this.logger.warn(`Description credit lookup failed: ${(error as Error).message}`);
+      }
+
       if (!selectedMatch) {
         if (allTmdbCandidates.length === 0) {
           return {
@@ -1210,6 +1220,33 @@ export class RegisterVideoUseCase {
       this.logger.warn(`  [VERIFY] Plot comparison failed: ${(error as Error).message}`);
       return null;
     }
+  }
+
+  /** Use the opening work credit, before recommendations and promotional footers. */
+  private async matchDescriptionCredit(description: string): Promise<TMDBMatchResult | null> {
+    const line = description.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? '';
+    const dated = line.match(/(?:^|[가-힣\[（(]\s*)([A-Za-z][A-Za-z0-9 '&:.-]{1,80}?)\s*,\s*((?:19|20)\d{2})(?:[\]）)]|\s|$)/u);
+    const quoted = line.match(/^(영화|드라마|시리즈)\s*[:：]?\s*["“‘']([^"”’']{2,80})["”’']\s*(?:입니다|$)/u);
+    const term = (dated?.[1] ?? quoted?.[2])?.trim();
+    if (!term) return null;
+    const year = dated?.[2];
+    const type = quoted ? (quoted[1] === '영화' ? 'movie' : 'tv') : null;
+    const normalize = (name: string) => name.normalize('NFKC').toLowerCase().replace(/&/g, 'and').replace(/[^\p{L}\p{N}]/gu, '');
+    const local = line.match(/^(?:영화|드라마|시리즈)\s*[:：]\s*([^[]+)\[/u)?.[1];
+    const names = [term, ...(local ? [local] : [])].map(normalize);
+    const find = async (query: string) => (await this.contentSearch.searchMulti(query, year)).filter(c =>
+      (!type || c.type === type) &&
+      (!year || (c.data.releaseDate || c.data.firstAirDate)?.startsWith(year)) &&
+      [c.data.title, c.data.name, c.data.originalTitle, c.data.originalName]
+        .some(name => name && names.includes(normalize(name))));
+    let hits = await find(term);
+    if (!hits.length && /^[가-힣]{3,10}$/.test(term)) {
+      const variants = Array.from({ length: term.length - 1 }, (_, i) =>
+        term.slice(0, i + 1) + ' ' + term.slice(i + 1));
+      hits = (await Promise.all(variants.map(find))).flat();
+    }
+    const unique = new Map(hits.map(hit => [hit.type + ':' + hit.data.id, hit]));
+    return unique.size === 1 ? { ...hits[0], confidence: 90, searchTerm: term } : null;
   }
 
   private async resolveOriginalTitle(title: string, description: string): Promise<TMDBMatchResult | null> {
