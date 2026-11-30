@@ -1,3 +1,4 @@
+import { conflictingCreditType, needsEditionReview } from '@/domain/services/mapping-review';
 import { Injectable, Logger, Inject } from '@nestjs/common';
 import { INJECTION_TOKENS, MESSAGES, TMDB_CONFIG, TMDB_GENRE_REVERSE_MAP } from '@/shared/constants';
 import { compareTwoStrings, comparePlotContent } from '@/shared/utils/string.util';
@@ -734,11 +735,9 @@ export class RegisterVideoUseCase {
 
       if (selectedMatch && !corroboratedByCredit) {
         const selected = selectedMatch;
-        const normalize = (name?: string) => name?.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
-        const titleKey = normalize(selected.data.title || selected.data.name);
-        if (titleKey && allTmdbCandidates.some(other =>
-          other.type === selected.type && other.data.id !== selected.data.id &&
-          normalize(other.data.title || other.data.name) === titleKey)) {
+        if (conflictingCreditType(videoInfo.description, selected.type)) {
+          selectedMatch = { ...selected, reviewReason: '영상 설명에 명시된 작품 유형과 후보가 다름' };
+        } else if (needsEditionReview(selected.data, selected.type, allTmdbCandidates)) {
           selectedMatch = { ...selected, reviewReason: '같은 제목의 다른 판본이 있어요' };
         } else if (/리메이크|\bremake\b/i.test(videoInfo.title)) {
           selectedMatch = { ...selected, reviewReason: '리메이크 작품의 판본 확인 필요' };
