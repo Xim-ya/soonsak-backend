@@ -357,7 +357,8 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
 
   private async getYouTubeInstance(): Promise<Innertube> {
     if (!this.youtube) {
-      this.youtube = await Innertube.create();
+      // Metadata and captions do not need the player script used to resolve media URLs.
+      this.youtube = await Innertube.create({ retrieve_player: false });
     }
     return this.youtube;
   }
