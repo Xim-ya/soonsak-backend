@@ -1,73 +1,70 @@
+import { endingFeatures, EndingInput, recapScopeFeatures } from './ending-features';
+import { endingCalibration } from './ending-calibration';
 import { Injectable } from '@nestjs/common';
 
-/**
- * 결말 감지 서비스
- * 비디오 제목과 설명에서 결말 포함 여부를 감지하는 로직
- */
+export interface EndingSignals {
+  direct?: boolean;
+  confidence: number;
+  extractedTitle: string | null;
+  mediaTypeHint: string | null;
+  reasoning: string;
+  secondary?: boolean;
+}
+
+interface EndingWeights {
+  intercept: number;
+  coefficients: Record<string, number>;
+  tailEmbedding: number[];
+}
+
 @Injectable()
 export class EndingDetectionService {
-  private readonly explicitKeywords = [
-    '결말포함',
-    '결말',
-    '엔딩',
-    '스포일러',
-    '스포',
-    '최종화',
-    '마지막화',
-    '완결',
-  ];
+  readonly calibration: EndingWeights & { threshold: number; disagreement: EndingWeights; scopeDisagreement?: EndingWeights } = endingCalibration;
 
-  private readonly seriesPatterns = [
-    /시즌\s*\d+[\s\S]*시즌\s*\d+/,
-    /시즌\s*1[\s\S]*뉴\s*블러드/,
-    /전편/,
-    /총집편/,
-    // "몰아보기"는 결말포함 지표가 아님 - AI 판단에 위임
-    /전체\s*정리/,
-    /완전\s*정리/,
-    /처음부터\s*끝까지/,
-  ];
-
-  /**
-   * 제목과 설명에서 결말 포함 여부 감지
-   */
-  detectFromContent(title: string, description?: string): boolean {
-    const text = `${title} ${description || ''}`.toLowerCase();
-
-    if (this.hasExplicitKeyword(text)) {
-      return true;
+  decide(video: EndingInput, type: string, tail: string, probability: number, embedding: number[], extraction?: EndingSignals, opening = ''): boolean | null {
+    const weights = this.calibration.tailEmbedding;
+    if (embedding.length !== weights.length || !embedding.every(Number.isFinite)) {
+      throw new Error('Invalid ending narration embedding');
     }
-
-    if (this.matchesSeriesPattern(text)) {
-      return true;
-    }
-
-    if (this.hasMultipleSeasons(text)) {
-      return true;
-    }
-
-    return false;
+    const features = endingFeatures(video, type, tail, probability);
+    const baseMargin = this.score(this.calibration, features, embedding) - this.calibration.threshold;
+    const decision = baseMargin >= 0;
+    const qualify = (margin: number): boolean | null => {
+      const verdict = margin >= 0;
+      if (!Number.isFinite(margin) || !Number.isFinite(baseMargin) ||
+          !Number.isFinite(probability) || probability < 0 || probability > 100) return null;
+      const conflicting = extraction?.direct !== undefined && extraction.direct !== verdict;
+      const uncertainNarration = probability >= 40 && probability <= 60;
+      if (margin === 0 || (conflicting && uncertainNarration && Math.abs(margin) < 1)) return null;
+      return verdict;
+    };
+    if (extraction?.direct === undefined || extraction.direct === decision) return qualify(baseMargin);
+    const confidence = extraction.confidence / 100;
+    const signals: Record<string, number> = {
+      ...features,
+      direct: Number(extraction.direct),
+      interaction: Number(extraction.direct) * features.evidence,
+      directConfidence: confidence,
+      directPresent: Number(Boolean(extraction.extractedTitle)),
+      typeAgrees: Number(Boolean(type) && extraction.mediaTypeHint === type),
+      directTrust: extraction.direct ? confidence : -confidence,
+      wasInTranscript: Number(extraction.reasoning.includes('자막')),
+      wasInTitle: Number(extraction.reasoning.includes('제목')),
+      wasInDescription: Number(extraction.reasoning.includes('설명')),
+    };
+    if (extraction.secondary !== undefined) signals.extraPhase = extraction.secondary ? 1 : -1;
+    const reviewMargin = this.score(this.calibration.disagreement, signals, embedding);
+    const reviewed = reviewMargin >= 0;
+    const scopeModel = this.calibration.scopeDisagreement;
+    if (reviewed === extraction.direct || !scopeModel) return qualify(reviewMargin);
+    const scopeSignals = { ...signals, ...recapScopeFeatures(video, opening, tail) };
+    return qualify(this.score(scopeModel, scopeSignals, embedding));
   }
 
-  /**
-   * 명시적 결말 키워드 존재 여부
-   */
-  private hasExplicitKeyword(text: string): boolean {
-    return this.explicitKeywords.some((keyword) => text.includes(keyword));
-  }
-
-  /**
-   * 시리즈 전체 패턴 매칭
-   */
-  private matchesSeriesPattern(text: string): boolean {
-    return this.seriesPatterns.some((pattern) => pattern.test(text));
-  }
-
-  /**
-   * 다중 시즌 언급 확인 (3개 이상)
-   */
-  private hasMultipleSeasons(text: string): boolean {
-    const seasonMatches = text.match(/시즌\s*\d+/g);
-    return Boolean(seasonMatches && seasonMatches.length >= 3);
+  private score(model: EndingWeights, features: Record<string, number>, embedding: number[]): number {
+    let score = model.intercept;
+    for (const [name, value] of Object.entries(features)) score += value * (model.coefficients[name] || 0);
+    for (let i = 0; i < embedding.length; i++) score += embedding[i] * model.tailEmbedding[i];
+    return score;
   }
 }

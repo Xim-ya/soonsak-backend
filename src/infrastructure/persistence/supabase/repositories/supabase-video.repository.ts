@@ -15,6 +15,16 @@ export class SupabaseVideoRepository implements IVideoRepository {
 
   constructor(private readonly supabaseProvider: SupabaseClientProvider) {}
 
+  async endingReferences(channelId: string, excludeVideoId: string) {
+    const { data, error } = await this.supabaseProvider.getClient().from(SUPABASE_TABLES.VIDEOS)
+      .select('title,runtime,includes_ending,content_id,content_type').eq('channel_id', channelId)
+      .eq('status', 'confirmed').neq('id', excludeVideoId).not('includes_ending', 'is', null)
+      .not('content_id', 'is', null).order('id').limit(1000);
+    if (error) throw new Error(error.message);
+    return (data || []).map(row => ({ title: row.title, runtime: row.runtime, includesEnding: row.includes_ending,
+      workId: row.content_id, workType: row.content_type }));
+  }
+
   async queueMappingReview(input: Parameters<IVideoRepository['queueMappingReview']>[0]): Promise<void> {
     const { error } = await this.supabaseProvider.getClient().from(SUPABASE_TABLES.VIDEOS)
       .upsert({ id: input.id, title: input.title, channel_id: input.channelId, thumbnail_url: input.thumbnail,

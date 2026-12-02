@@ -13,6 +13,7 @@ export interface RegisterVideoInput {
   channelName: string;
   thumbnail: string;
   viewCount?: number;
+  previousWork?: { id: number; type: ContentTypeValue };
 }
 
 /**

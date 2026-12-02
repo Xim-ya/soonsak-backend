@@ -34,7 +34,7 @@ export interface DirectExtractionResult {
   /** 추출 근거 */
   reasoning: string;
   /** 결말 포함 여부 */
-  includesEnding: boolean;
+  includesEnding?: boolean;
 }
 
 /**
@@ -68,10 +68,29 @@ export interface AIAnalysisResult {
   selectedTMDBMatch?: SelectedTMDBMatch;
 }
 
+export interface CatalogEvidence {
+  key: string;
+  facts: string;
+}
+
+export interface StoryIdentification {
+  key: string;
+  evidence: Array<{ source: string; catalog: string }>;
+}
+
 /**
  * AI 분석기 포트 (OpenAI 추상화)
  */
 export interface IAIAnalyzerPort {
+  embedEndingNarration(tail: string): Promise<number[]>;
+  estimateEnding(title: string, description: string, tags: string[], duration: number, work: string, type: string, opening: string, tail: string, promptVersion?: 'v2'): Promise<number>;
+  classifyEnding(title: string, description: string, duration: number, transcript: string, videoId: string, work: string, channelExamples: {title:string;seconds:number;ending:boolean}[]): Promise<boolean | null>;
+  readFrameCredit(videoId: string): Promise<{ title: string; year: string | null } | null>;
+  getEndingTranscript(videoId: string): Promise<string>;
+  getMappingTranscript(videoId: string): Promise<string>;
+  suggestStoryTitles(source: string): Promise<string[]>;
+  identifyStory(source: string, candidates: CatalogEvidence[]): Promise<StoryIdentification | null>;
+  transliterateWorkTitle(title: string, language: 'english' | 'korean'): Promise<string[]>;
   identifyOriginalTitle(title: string, description: string): Promise<{
     originalTitle: string;
     mediaType: 'movie' | 'tv';

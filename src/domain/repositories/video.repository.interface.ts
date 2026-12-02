@@ -4,12 +4,22 @@ import { VideoId, TMDBId } from '../value-objects';
 /**
  * 비디오 리포지토리 인터페이스
  */
+export interface EndingReference {
+  title: string;
+  runtime: number;
+  includesEnding: boolean;
+  workId: number;
+  workType: string;
+}
+
 export interface IVideoRepository {
+  endingReferences(channelId: string, excludeVideoId: string): Promise<EndingReference[]>;
+
   /**
    * 비디오 ID로 존재 여부 확인
    */
   queueMappingReview(input: { id: string; title: string; channelId: string | null; thumbnail: string;
-    runtime: number; includesEnding: boolean; uploadedAt: string; reason: string }): Promise<void>;
+    runtime: number; includesEnding: boolean | null; uploadedAt: string; reason: string }): Promise<void>;
 
   exists(id: VideoId): Promise<boolean>;
 

@@ -10,7 +10,10 @@ export interface YouTubeVideoInfo {
   channelId: string;
   channelTitle: string;
   thumbnail: string;
+  keywords?: string[];
   transcript?: string;
+  endingTranscript?: string;
+  transcriptFailure?: TranscriptResult['failure'];
   viewCount?: number;
   likeCount?: number;
   isShorts?: boolean;
@@ -21,6 +24,8 @@ export interface YouTubeVideoInfo {
  */
 export interface TranscriptResult {
   text: string;
+  endingText?: string;
+  failure?: 'rate_limited' | 'login_required' | 'unconfirmed' | 'cooldown';
   segments?: Array<{
     start: number;
     end: number;

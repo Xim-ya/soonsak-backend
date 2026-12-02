@@ -1,5 +1,12 @@
 import { Injectable } from '@nestjs/common';
 
+// Only a single, explicitly labeled work at the end of a recap headline.
+export function headlineRecapCredit(title: string) {
+  if ((title.match(/[《≪〈]/gu) || []).length !== 1) return null;
+  const match = title.match(/(영화|드라마|시리즈)\s*[《≪〈]([^《≪〈》≫〉\n]{2,65})[》≫〉]\s*몰아보기[.!?~\s]*$/u);
+  return match ? { work: match[2].trim(), kind: match[1] } : null;
+}
+
 /**
  * 제목 추출 서비스
  * YouTube 제목과 설명에서 영화/TV 제목 후보를 추출하는 12개 패턴 매칭 로직
@@ -104,6 +111,12 @@ export class TitleExtractionService {
   }
 
   private extractFromTitle(title: string, candidates: string[]): void {
+    const recap = headlineRecapCredit(title);
+    if (recap) {
+      candidates.push(recap.work);
+      return;
+    }
+
     // 패턴 1: "제목 | 기타정보"
     const pipeMatch = title.match(/^([^|]+)\s*\|/);
     if (pipeMatch?.[1]?.trim()) {

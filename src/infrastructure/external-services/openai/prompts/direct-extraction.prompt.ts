@@ -1,3 +1,5 @@
+import { seriesEndingScope } from './ending-evidence.prompt';
+
 /**
  * Phase 1: Direct Extraction Prompt
  * 자막에서 명시적으로 언급된 제목만 추출하는 간단하고 정확한 프롬프트
@@ -228,6 +230,10 @@ ${transcriptEnd || ''}
 
 === 결말 포함 여부 판단 ===
 
+시리즈에는 아래 회차 기준을 우선 적용한다.
+${seriesEndingScope}
+
+다음은 영화에 적용하는 기준이다.
 **1. 제목에 명시적 키워드가 있으면 무조건 true:**
 - "결말", "결말포함", "엔딩", "스포일러", "최종화"
 - 이 키워드가 있으면 다른 조건 무시하고 includes_ending = true

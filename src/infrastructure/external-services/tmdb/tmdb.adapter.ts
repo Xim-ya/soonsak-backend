@@ -142,6 +142,10 @@ interface TMDBImagesResponse {
  * TMDB 상세 정보 응답 (Movie/TV 공통 필드)
  */
 interface TMDBDetailsResponse {
+  alternative_titles?: { titles?: Array<{ title: string }>; results?: Array<{ title: string }> };
+  translations?: { translations: Array<{ iso_639_1: string; data: { overview?: string; title?: string; name?: string } }> };
+  status?: string;
+  seasons?: Array<{ season_number: number; episode_count?: number }>;
   id: number;
   tagline?: string;
   backdrop_path?: string;
@@ -274,7 +278,7 @@ export class TMDBAdapter implements IContentSearchPort, OnModuleInit {
         for (const result of enResponse.results) {
           if (candidates.length >= TMDB_CONFIG.SEARCH_LIMIT_TOTAL) break;
           if (this.isContentResult(result)) {
-            if (!candidates.find((c) => c.data.id === result.id)) {
+            if (!candidates.find((c) => c.type === result.media_type && c.data.id === result.id)) {
               candidates.push({
                 type: result.media_type,
                 data: this.mapSearchResult(result),
@@ -350,10 +354,17 @@ export class TMDBAdapter implements IContentSearchPort, OnModuleInit {
     }));
   }
 
+  async getEpisodeOverview(seriesId: number, season: number, episode: number): Promise<string> {
+    const result = await this.makeRequest<{ overview?: string }>(
+      `/tv/${seriesId}/season/${season}/episode/${episode}`, { language: 'ko-KR' },
+    );
+    return result.overview || '';
+  }
+
   async getDetails(id: number, type: ContentTypeValue): Promise<ContentDetails> {
     const endpoint = type === 'movie' ? `/movie/${id}` : `/tv/${id}`;
     const response = await this.makeRequest<TMDBDetailsResponse>(endpoint, {
-      append_to_response: 'credits',
+      append_to_response: 'credits,translations,alternative_titles',
     });
 
     const releaseDate = type === 'movie' ? response.release_date : response.first_air_date;
@@ -376,8 +387,18 @@ export class TMDBAdapter implements IContentSearchPort, OnModuleInit {
       .slice(0, 5)
       .map((c) => ({ id: c.id, name: c.name })) || [];
 
+    const regularSeasons = response.seasons?.filter(season => season.season_number > 0);
     return {
       id: response.id,
+      completedSingleSeasonEpisodeCount: response.status === 'Ended' && regularSeasons?.length === 1
+        ? regularSeasons[0].episode_count : undefined,
+      seasonNumbers: response.seasons?.map(season => season.season_number),
+      aliases: [...new Set([
+        ...(response.alternative_titles?.titles || response.alternative_titles?.results || []).map(t => t.title),
+        ...(response.translations?.translations || []).filter(t => ['ko','en'].includes(t.iso_639_1))
+          .flatMap(t => t.data.title || t.data.name || []),
+      ].filter(Boolean))],
+      englishOverview: response.translations?.translations.find(t => t.iso_639_1 === 'en' && t.data.overview)?.data.overview,
       tagline: response.tagline,
       backdropPath: response.backdrop_path,
       releaseDate,
@@ -388,6 +409,7 @@ export class TMDBAdapter implements IContentSearchPort, OnModuleInit {
       originCountry,
       directors,
       mainCast,
+      characters: response.credits?.cast?.slice(0, 20).flatMap(person => person.character ? [person.character] : []),
     };
   }
 

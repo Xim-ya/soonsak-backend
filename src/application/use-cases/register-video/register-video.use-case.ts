@@ -1,4 +1,13 @@
-import { conflictingCreditType, needsEditionReview } from '@/domain/services/mapping-review';
+import { endsWithSeriesPitch, hasEndingLabel, narratesAdaptationFinale, corroboratesEpisodeAction, narratedEpisodeEnd, reconcileEndingNarration } from '@/domain/services/ending-narration-patterns';
+import { EndingSignals } from '@/domain/services/ending-detection.service';
+import { chapteredWorks } from './match-chapter-works';
+import { matchSequelAlias, needsSequelCreditReview } from './match-sequel-alias';
+import { matchFrameCredit } from './match-frame-credit';
+import { dubRoleNames, matchDubCredits, matchDatedRecap, matchStoryEvidence, needsHistoricalCreditReview, verifyTaggedEdition } from './match-story-evidence';
+import { creditedCountry, matchChapteredSeries, matchCreditedTitle, named, normalizeWorkTitle, openingCreditLines, readWorkCredit } from './match-credited-title';
+import { matchTransliteratedCredit } from './match-transliterated-credit';
+import { matchBilingualCredit, matchSourceEvidence } from './match-source-evidence';
+import { nonRecapReason, conflictingCreditType, contradictorySubjectType, multipleReviewedFilms, needsEditionReview } from '@/domain/services/mapping-review';
 import { Injectable, Logger, Inject } from '@nestjs/common';
 import { INJECTION_TOKENS, MESSAGES, TMDB_CONFIG, TMDB_GENRE_REVERSE_MAP } from '@/shared/constants';
 import { compareTwoStrings, comparePlotContent } from '@/shared/utils/string.util';
@@ -95,11 +104,104 @@ export class RegisterVideoUseCase {
 
       this.logger.log(`  Video duration: ${videoInfo.duration}초 (${Math.round(videoInfo.duration / 60)}분)`);
 
+      let transcript = videoInfo.transcript || '';
+      let endingTranscript = videoInfo.endingTranscript;
+      if (!transcript.trim()) {
+        const caption = await this.youtubeExtractor.getTranscript(videoId);
+        if (!caption?.text.trim()) {
+          const channelId = videoInfo.channelId
+            ? await this.getOrCreateChannelWithMetadata(videoInfo.channelId, videoInfo.channelTitle)
+            : null;
+          const reason = '자막 미확보 · 결말 판정 보류 (' + (caption?.failure || 'unconfirmed') + ')';
+          await this.videoRepository.queueMappingReview({
+            id: videoId, title: videoInfo.title, channelId, thumbnail: videoInfo.thumbnail,
+            runtime: videoInfo.duration, uploadedAt: videoInfo.publishedAt, includesEnding: null, reason,
+          });
+          return { success: true, reviewPending: true, message: reason };
+        }
+        transcript = caption.text;
+        endingTranscript = caption.endingText;
+      }
+
+      videoInfo.transcript = transcript;
+      videoInfo.endingTranscript = endingTranscript;
+
       let selectedMatch: TMDBMatchResult | null = null;
-      let includesEnding = this.endingDetectionService.detectFromContent(
-        videoInfo.title,
-        videoInfo.description,
-      );
+      let endingSignals: EndingSignals | undefined;
+      let endingReviewReason = '결말 판정 근거 부족';
+      const endingVerdict = async (match?: TMDBMatchResult | null): Promise<boolean | null> => {
+        const tail = (endingTranscript || transcript).slice(-14000);
+        const work = match?.data.title || match?.data.name || '';
+        const type = match?.type || '';
+        const args = [videoInfo.title, videoInfo.description.slice(0,3000), videoInfo.keywords || [],
+          videoInfo.duration, work, type, transcript.slice(0,1000), tail] as const;
+        try {
+          const [probability, embedding] = await Promise.all([
+            this.aiAnalyzer.estimateEnding(...args),
+            this.aiAnalyzer.embedEndingNarration(tail.slice(-1800)),
+          ]);
+          const decide = (score: number) =>
+            this.endingDetectionService.decide(videoInfo, type, tail, score, embedding, endingSignals, transcript);
+          const initial = decide(probability);
+          if (type === 'tv' && endsWithSeriesPitch(tail) && !narratesAdaptationFinale(tail)) {
+            // Resolve the conflict against the transcript before the calibrated
+            // classifier or an episode boundary can promote the video to included.
+            const evidenceScore = await this.aiAnalyzer.estimateEnding(...args, 'v2');
+            if (evidenceScore <= 20 && !hasEndingLabel(videoInfo.title)) return false;
+            if (evidenceScore < 90 || initial !== true) {
+              endingReviewReason = '작품 추천 직전의 미해결 질문과 결말 공개 근거를 확인해야 함';
+              return null;
+            }
+          }
+          if (process.env.OPENAI_ENDING_PROMPT_VERSION === 'review' && initial !== null &&
+              endingSignals?.direct !== undefined && endingSignals.direct !== initial) {
+            const secondScore = await this.aiAnalyzer.estimateEnding(...args, 'v2');
+            if (decide(secondScore) === null) return null;
+          }
+          const verdict = reconcileEndingNarration(initial, type, videoInfo.title, tail, probability, endingSignals?.direct);
+          if (initial === false && verdict === null) endingReviewReason = hasEndingLabel(videoInfo.title)
+            ? '제목에 명시된 결말 포함과 자막 판정이 충돌' : '명시된 회차 종료와 작품 결말 판정이 충돌';
+          if (initial === true && verdict === null) endingReviewReason = '후속편 예고와 현재 작품의 결말 구분 필요';
+          if (verdict === false && match?.type === 'tv' && endingSignals?.direct === true) {
+            const ending = narratedEpisodeEnd(tail);
+            if (ending) {
+              try {
+                const details = await this.contentSearch.getDetails(match.data.id, 'tv');
+                const seasons = (details.seasonNumbers || []).filter(s => s > 0);
+                if (seasons.length === 1 && ending.episode === details.completedSingleSeasonEpisodeCount && details.genreIds?.length &&
+                    !details.genreIds.some(g => [99, 10763, 10764, 10767].includes(g))) {
+                  const overview = await this.contentSearch.getEpisodeOverview(match.data.id, seasons[0], ending.episode);
+                  if (corroboratesEpisodeAction(ending.narration, overview)) return true;
+                }
+              } catch {
+                this.logger.warn(`[${videoId}] Episode corroboration unavailable`);
+              }
+            }
+          }
+          if (match?.type === 'tv' && narratesAdaptationFinale(tail)) return true;
+          return verdict;
+        } catch {
+          endingReviewReason = '결말 판정 실패';
+          this.logger.warn(`[${videoId}] Ending assessment unavailable; queuing review`);
+          return null;
+        }
+      };
+      const scopeReason = nonRecapReason(videoInfo.title, transcript);
+      if (scopeReason) {
+        const channelId = videoInfo.channelId ? await this.getOrCreateChannelWithMetadata(videoInfo.channelId, videoInfo.channelTitle) : null;
+        await this.videoRepository.queueMappingReview({ id: videoId, title: videoInfo.title, channelId,
+          thumbnail: videoInfo.thumbnail, runtime: videoInfo.duration, includesEnding: null,
+          uploadedAt: videoInfo.publishedAt, reason: scopeReason });
+        return { success: true, message: scopeReason, reviewPending: true };
+      }
+      const chapters = await chapteredWorks(videoInfo.title, videoInfo.description, this.contentSearch);
+      if (chapters.length >= 2) {
+        const channelId = videoInfo.channelId ? await this.getOrCreateChannelWithMetadata(videoInfo.channelId, videoInfo.channelTitle) : null;
+        await this.videoRepository.queueMappingReview({ id: videoId, title: videoInfo.title, channelId,
+          thumbnail: videoInfo.thumbnail, runtime: videoInfo.duration, includesEnding: null, uploadedAt: videoInfo.publishedAt,
+          reason: '복수 작품 모음 · 챕터에서 서로 다른 작품 확인: ' + chapters.join(', ') });
+        return { success: true, message: '관리자 매핑 검토 대기', reviewPending: true };
+      }
       let aiExtractedTitles: string[] = [];
       let aiInferredTitles: string[] = [];
       let aiEnglishTitles: string[] = [];
@@ -125,6 +227,13 @@ export class RegisterVideoUseCase {
           videoDuration: videoInfo.duration,
         });
 
+        endingSignals = {
+          direct: directResult.includesEnding,
+          confidence: directResult.confidence,
+          extractedTitle: directResult.extractedTitle,
+          mediaTypeHint: directResult.mediaTypeHint,
+          reasoning: directResult.reasoning,
+        };
         this.logger.log(`  [Phase 1] Result: title="${directResult.extractedTitle}", confidence=${directResult.confidence}, mediaType=${directResult.mediaTypeHint}`);
 
         if (directResult.extractedTitle && directResult.confidence >= 80) {
@@ -132,8 +241,6 @@ export class RegisterVideoUseCase {
           phase1Success = true;
           aiExtractedTitles = [directResult.extractedTitle];
           aiConfidence = directResult.confidence;
-          // 키워드 기반 결말 판단이 true면 유지, 아니면 AI 결과 사용
-          includesEnding = includesEnding || directResult.includesEnding;
           // anime/documentary를 movie로 변환 (TMDB API 호환성)
           phase1MediaTypeHint = this.convertMediaTypeHint(directResult.mediaTypeHint);
 
@@ -141,7 +248,6 @@ export class RegisterVideoUseCase {
         } else if (directResult.extractedTitle && directResult.confidence >= 60) {
           // 중간 신뢰도: Phase 2로 확인하되 Phase 1 결과 유지
           aiExtractedTitles = [directResult.extractedTitle];
-          includesEnding = directResult.includesEnding || includesEnding;
           // anime/documentary를 movie로 변환 (TMDB API 호환성)
           phase1MediaTypeHint = this.convertMediaTypeHint(directResult.mediaTypeHint);
 
@@ -164,14 +270,13 @@ export class RegisterVideoUseCase {
             tmdbCandidates: [],
           });
 
+          if (endingSignals) endingSignals.secondary = aiAnalysis.includesEnding;
           // Phase 1에서 추출한 제목이 있으면 유지, 없으면 Phase 2 결과 사용
           if (aiExtractedTitles.length === 0) {
             aiExtractedTitles = aiAnalysis.extractedTitles || [];
           }
           aiInferredTitles = aiAnalysis.inferredTitles || [];
           aiEnglishTitles = aiAnalysis.englishTitles || [];
-          // 키워드 기반 결말 판단이 true면 유지, 아니면 AI 결과 사용
-          includesEnding = includesEnding || aiAnalysis.includesEnding;
           aiConfidence = aiAnalysis.confidence || 0;
 
           this.logger.log(`  [Phase 2] Confidence: ${aiConfidence}`);
@@ -328,7 +433,6 @@ export class RegisterVideoUseCase {
             }
           }
 
-          this.logger.log(`  [Phase 2] Ending: ${includesEnding ? '결말포함' : '결말없음'}`);
           this.logger.log(`  [Phase 2] searchQueries: ${aiAnalysis.searchQueries?.join(', ') || '없음'}`);
           this.logger.log(`  [Phase 2] selectedMatch: ${selectedMatch ? `${selectedMatch.data.title || selectedMatch.data.name} (id=${selectedMatch.data.id})` : '없음'}`);
           if (skipInferredMatch) {
@@ -385,7 +489,7 @@ export class RegisterVideoUseCase {
                 const webTmdbCandidates = await this.searchTMDBCandidatesParallel(searchTitles, '', yearStr, aiInference.mediaTypeHint ?? undefined);
 
                 for (const c of webTmdbCandidates) {
-                  if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+                  if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
                     allTmdbCandidates.push(c);
                   }
                 }
@@ -463,7 +567,7 @@ export class RegisterVideoUseCase {
                 const properNounCandidates = await this.searchTMDBCandidatesParallel(allProperNouns.slice(0, 3));
 
                 for (const c of properNounCandidates) {
-                  if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+                  if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
                     allTmdbCandidates.push(c);
                   }
                 }
@@ -515,7 +619,7 @@ export class RegisterVideoUseCase {
                 });
 
                 for (const c of discoverResults) {
-                  if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+                  if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
                     allTmdbCandidates.push(c);
                   }
                 }
@@ -567,7 +671,7 @@ export class RegisterVideoUseCase {
 
               const webTmdbCandidates = await this.searchTMDBCandidatesParallel(searchTitles, '', extracted.year?.toString());
               for (const c of webTmdbCandidates) {
-                if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+                if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
                   allTmdbCandidates.push(c);
                 }
               }
@@ -609,7 +713,7 @@ export class RegisterVideoUseCase {
 
         const ytTmdbCandidates = await this.searchTMDBCandidatesParallel(titleCandidates, videoInfo.description);
         for (const c of ytTmdbCandidates) {
-          if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+          if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
             allTmdbCandidates.push(c);
           }
         }
@@ -722,7 +826,11 @@ export class RegisterVideoUseCase {
 
       let corroboratedByCredit = false;
       try {
-        const credited = await this.matchDescriptionCredit(videoInfo.description) ??
+        const opening = openingCreditLines(videoInfo.description);
+        const credited = await matchBilingualCredit(this.contentSearch, opening) ??
+          await matchCreditedTitle(this.contentSearch, videoInfo.title, opening, videoInfo.keywords || []) ??
+          await matchSequelAlias(this.aiAnalyzer, this.contentSearch, videoInfo.title, opening) ??
+          await this.matchDescriptionCredit(videoInfo.description) ??
           (matchConfidence <= 70 ? await this.matchCastCredit(videoInfo.title, videoInfo.description) : null);
         if (credited) {
           corroboratedByCredit = true;
@@ -735,6 +843,13 @@ export class RegisterVideoUseCase {
 
       if (selectedMatch && !corroboratedByCredit) {
         const selected = selectedMatch;
+        const credit = readWorkCredit(videoInfo.title, openingCreditLines(videoInfo.description));
+        if (credit && !named(selected.data, credit.work)) {
+          const details = await this.contentSearch.getDetails(selected.data.id, selected.type).catch(() => null);
+          if (!details?.aliases?.some(alias => normalizeWorkTitle(alias) === normalizeWorkTitle(credit.work))) {
+            selectedMatch = { ...selected, reviewReason: '영상의 작품명과 후보의 등록된 제목이 달라요' };
+          }
+        }
         if (conflictingCreditType(videoInfo.description, selected.type)) {
           selectedMatch = { ...selected, reviewReason: '영상 설명에 명시된 작품 유형과 후보가 다름' };
         } else if (needsEditionReview(selected.data, selected.type, allTmdbCandidates)) {
@@ -744,7 +859,106 @@ export class RegisterVideoUseCase {
         }
       }
 
-      if (!selectedMatch || selectedMatch.reviewReason || matchConfidence < 80 || !selectedMatch.data.posterPath) {
+      if (!selectedMatch || selectedMatch.reviewReason || matchConfidence < 80) {
+        try {
+          const grounded = await matchSourceEvidence(this.contentSearch, videoInfo.title, videoInfo.description, videoInfo.keywords)
+            ?? await matchTransliteratedCredit(this.aiAnalyzer, this.contentSearch, videoInfo.title, videoInfo.description)
+            ?? await matchStoryEvidence(this.aiAnalyzer, this.contentSearch, videoInfo, allTmdbCandidates)
+            ?? await matchFrameCredit(this.aiAnalyzer, this.contentSearch, videoInfo);
+          if (grounded?.data.posterPath && !conflictingCreditType(videoInfo.description, grounded.type)) {
+            selectedMatch = grounded;
+            matchConfidence = 90;
+          }
+        } catch (error) {
+          this.logger.warn(`Source evidence lookup failed: ${(error as Error).message}`);
+        }
+      }
+
+      const roles = dubRoleNames(videoInfo.description);
+      const dubbed = await matchDubCredits(this.aiAnalyzer, this.contentSearch, videoInfo, roles).catch(() => null);
+      const corroborated = dubbed
+        ?? await matchDatedRecap(this.aiAnalyzer, this.contentSearch, videoInfo).catch(() => null);
+      if (corroborated && !conflictingCreditType(videoInfo.description, corroborated.type)) {
+        selectedMatch = corroborated;
+        matchConfidence = 90;
+      }
+
+      const sharedSetting = /만나게\s*해준.{2,40}알아보기/u.test(videoInfo.title) &&
+        !readWorkCredit(videoInfo.title, openingCreditLines(videoInfo.description));
+      if (selectedMatch) {
+        const source = normalizeWorkTitle(videoInfo.title + ' ' + videoInfo.description);
+        const names = [selectedMatch.data.title, selectedMatch.data.name, selectedMatch.data.originalName, selectedMatch.data.originalTitle]
+          .filter((name): name is string => Boolean(name)).map(normalizeWorkTitle);
+        const comparative = /제작진이?\s*만든|[《≪〈](?:프라임\s*비디오|넷플릭스|디즈니\+?|웨이브)[》≫〉]/u.test(videoInfo.title);
+        if (comparative && !names.some(name => name.length >= 2 && source.includes(name)) &&
+            !(videoInfo.transcript || await this.aiAnalyzer.getMappingTranscript(videoId).catch(() => ''))) {
+          const frame = await matchFrameCredit(this.aiAnalyzer, this.contentSearch, videoInfo).catch(() => null);
+          if (frame?.data.posterPath && !conflictingCreditType(videoInfo.description, frame.type)) {
+            selectedMatch = frame;
+            matchConfidence = 90;
+          } else {
+            selectedMatch = { ...selectedMatch, reviewReason: '비교 작품이나 플랫폼만 명시되어 본편 확인이 필요해요' };
+          }
+        }
+      }
+      if (selectedMatch && sharedSetting) {
+        selectedMatch = { ...selectedMatch, reviewReason: '여러 작품을 연결하는 설정을 설명해 대표 작품을 확인해야 해요' };
+      }
+      if (selectedMatch?.reviewReason === '같은 제목의 다른 판본이 있어요' &&
+          await verifyTaggedEdition(this.aiAnalyzer, this.contentSearch, videoInfo, selectedMatch, allTmdbCandidates).catch(() => false)) {
+        selectedMatch = { ...selectedMatch, reviewReason: undefined };
+        matchConfidence = 90;
+      }
+      const multipleFilms = multipleReviewedFilms(videoInfo.title, videoInfo.description);
+      if (selectedMatch && multipleFilms) {
+        selectedMatch = { ...selectedMatch, reviewReason: '여러 영화가 포함된 영상의 대표 작품을 확인해야 해요' };
+      }
+      if (contradictorySubjectType(videoInfo.title, videoInfo.description)) {
+        const series = await matchChapteredSeries(this.contentSearch, videoInfo.title, videoInfo.description).catch(() => null);
+        if (series?.data.posterPath && !multipleFilms) {
+          selectedMatch = series;
+          matchConfidence = 90;
+        } else if (selectedMatch) {
+          selectedMatch = { ...selectedMatch, reviewReason: '영상 제목과 작품 소개의 매체 유형이 서로 달라요' };
+        }
+      }
+
+      const declaredCountry = creditedCountry(videoInfo.title, openingCreditLines(videoInfo.description));
+      if (declaredCountry && selectedMatch && !selectedMatch.reviewReason) {
+        const details = await this.contentSearch.getDetails(selectedMatch.data.id, selectedMatch.type).catch(() => null);
+        if (!details?.originCountry?.includes(declaredCountry)) {
+          selectedMatch = { ...selectedMatch, reviewReason: '영상에서 명시한 제작국을 TMDB 후보 정보에서 확인할 수 없어요' };
+        }
+      }
+      if (selectedMatch?.type === 'movie' && !selectedMatch.reviewReason && matchConfidence >= 80 &&
+          await needsSequelCreditReview(this.aiAnalyzer, this.contentSearch, videoInfo, selectedMatch.data)) {
+        selectedMatch = { ...selectedMatch, reviewReason: '속편과 구분할 독립적인 판본 근거를 확인할 수 없어요' };
+      }
+
+      if (selectedMatch && !selectedMatch.reviewReason && matchConfidence >= 80 &&
+          await needsHistoricalCreditReview(this.aiAnalyzer, this.contentSearch, videoInfo, selectedMatch).catch(() => true)) {
+        selectedMatch = { ...selectedMatch, reviewReason: '역사적 사건은 일치하지만 작품 크레디트를 확인할 수 없어요' };
+      }
+
+      if (multipleFilms || sharedSetting) {
+        endingReviewReason = multipleFilms ? '복수 작품의 결말 범위 확인 필요' : '여러 작품을 연결하는 설정의 결말 범위 확인 필요';
+      }
+      if (selectedMatch !== corroborated && selectedMatch && input.previousWork && !selectedMatch.reviewReason && matchConfidence >= 80 &&
+          (selectedMatch.data.id !== input.previousWork.id || selectedMatch.type !== input.previousWork.type)) {
+        const supported = await matchStoryEvidence(this.aiAnalyzer, this.contentSearch, videoInfo,
+          [...allTmdbCandidates, selectedMatch]).catch(() => null);
+        if (supported?.data.id !== selectedMatch.data.id || supported?.type !== selectedMatch.type) {
+          selectedMatch = { ...selectedMatch, reviewReason: '기존 작품을 바꿀 만큼 자막과 후보 줄거리가 일치하는지 확인 필요' };
+        }
+      }
+      const unverifiedDub = roles.length >= 3 && !dubbed && narratesAdaptationFinale(endingTranscript || transcript);
+      if (unverifiedDub) endingReviewReason = '더빙 배역표에 해당하는 작품 판본을 확인한 뒤 결말 판정';
+      if (unverifiedDub && selectedMatch && !selectedMatch.reviewReason) {
+        selectedMatch = { ...selectedMatch, reviewReason: '더빙 배역표와 후보 등장인물이 일치하는지 확인 필요' };
+      }
+      const usableMatch = selectedMatch && !selectedMatch.reviewReason && matchConfidence >= 80 && selectedMatch.data.posterPath;
+      const includesEnding = multipleFilms || sharedSetting || unverifiedDub ? null : await endingVerdict(usableMatch ? selectedMatch : null);
+      if (includesEnding === null || !selectedMatch || !usableMatch) {
         const channelId = videoInfo.channelId ? await this.getOrCreateChannelWithMetadata(
           videoInfo.channelId, videoInfo.channelTitle) : null;
         const reason = selectedMatch
@@ -752,7 +966,7 @@ export class RegisterVideoUseCase {
           : '작품을 식별할 근거가 부족해요';
         await this.videoRepository.queueMappingReview({ id: videoId, title: videoInfo.title, channelId,
           thumbnail: videoInfo.thumbnail, runtime: videoInfo.duration, includesEnding,
-          uploadedAt: videoInfo.publishedAt, reason });
+          uploadedAt: videoInfo.publishedAt, reason: includesEnding === null ? endingReviewReason + ' · ' + reason : reason });
         return { success: true, message: '관리자 매핑 검토 대기', reviewPending: true };
       }
 
@@ -940,7 +1154,7 @@ export class RegisterVideoUseCase {
 
     // 중복 제거하며 전체 목록에 추가
     for (const c of tmdbCandidates) {
-      if (!allTmdbCandidates.find((e) => e.data.id === c.data.id)) {
+      if (!allTmdbCandidates.find((e) => e.type === c.type && e.data.id === c.data.id)) {
         allTmdbCandidates.push(c);
       }
     }
@@ -1176,7 +1390,7 @@ export class RegisterVideoUseCase {
 
     // 유사 제목 후보 찾기: 추출된 제목이 다른 후보 제목의 prefix/substring인 경우
     const similarCandidates = candidates.filter((c) => {
-      if (c.data.id === currentMatch.data.id) return false;
+      if (c.type === currentMatch.type && c.data.id === currentMatch.data.id) return false;
 
       const otherTitle = (c.data.title || c.data.name || '').toLowerCase();
       const otherOriginal = (c.data.originalTitle || c.data.originalName || '').toLowerCase();
@@ -1382,7 +1596,7 @@ export class RegisterVideoUseCase {
       }
       searchSummary.push(`${candidate}:${results.length}`);
       for (const result of results) {
-        if (!tmdbCandidates.find((c) => c.data.id === result.data.id)) {
+        if (!tmdbCandidates.find((c) => c.type === result.type && c.data.id === result.data.id)) {
           tmdbCandidates.push({
             type: result.type,
             data: result.data,

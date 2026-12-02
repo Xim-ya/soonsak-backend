@@ -1,3 +1,4 @@
+import { seriesEndingScope } from './ending-evidence.prompt';
 import { ContentMatchResult } from '@/application/ports';
 
 /**
@@ -278,7 +279,8 @@ ${fewShotExamples}
 → 3-4개의 다양한 검색어 생성 (줄거리 키워드 + 시간 요소 기반!)
 
 **4단계: 결말 포함 여부 판단**
-다음 키워드/패턴 확인:
+${seriesEndingScope}
+영화의 보조 단서:
 - 강한 신호: "결말", "엔딩", "스포일러", "반전", "최종화", 결말 장면 서술
 - 약한 신호: "마지막" (문맥 확인 필요)
 → includes_ending 결정

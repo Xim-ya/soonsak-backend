@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Innertube, type Types } from 'youtubei.js';
-import { YoutubeTranscript } from 'youtube-transcript';
+import { YoutubeTranscript, YoutubeTranscriptNotAvailableLanguageError } from 'youtube-transcript';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import * as fs from 'fs';
@@ -51,7 +51,7 @@ const delay = (ms: number): Promise<void> =>
 
 /** 429 에러 여부 확인 */
 const isRateLimitError = (error: Error): boolean =>
-  error.message.includes('429') || error.message.includes('Too Many Requests');
+  /(?:HTTP(?: Error)?[ :]+429\b|\bToo Many Requests\b)/i.test(error.message);
 
 /** 쿠키 만료/봇 감지 에러 여부 확인 */
 const isCookieError = (error: Error): boolean =>
@@ -99,6 +99,14 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
   private consecutiveFailures = 0;
   private circuitOpenedAt: number | null = null;
   private rateLimitNotified = false; // rate limit 알림 중복 방지
+
+  private readonly captionTracks = new Map<string, string>();
+  private readonly transcriptRequests = new Map<string, Promise<TranscriptResult>>();
+  private transcriptQueue: Promise<void> = Promise.resolve();
+  private readonly recentTranscripts = new Map<string, { result: TranscriptResult; expires: number }>();
+  private readonly recentMetadata = new Map<string, { result: YouTubeVideoInfo; expires: number }>();
+  private nextTranscriptAt = 0;
+  private transcriptRetryAt = 0;
 
   constructor(private readonly configService: ConfigService) {
     this.maxTranscriptLength = this.configService.get<number>(
@@ -360,6 +368,9 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
       throw new Error(`Invalid video ID: ${videoId}`);
     }
 
+    const recent = this.recentMetadata.get(normalizedId);
+    if (recent && recent.expires > Date.now()) return { ...recent.result };
+
     // youtubei.js 17 단독 사용 — 쿠키 불필요, YouTube InnerTube API 호출.
     // WEB client가 degraded 응답(필수 필드 누락)을 돌려줄 때가 있어 IOS → ANDROID client로 순차 재시도하고,
     // 그래도 채널/썸네일이 빠지면 oEmbed로 최종 보완한다. duration은 InnerTube 외에는 받을 곳이 없으므로
@@ -411,29 +422,88 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
       result.publishedAt = new Date().toISOString();
     }
 
+    if (this.recentMetadata.size >= 256) this.recentMetadata.delete(this.recentMetadata.keys().next().value!);
+    this.recentMetadata.set(normalizedId, { result: { ...result }, expires: Date.now() + 10 * 60_000 });
     return result;
   }
 
-  async getTranscript(videoId: string): Promise<TranscriptResult | null> {
-    // 1차: youtube-transcript 패키지로 자막 추출 시도 (쿠키 불필요)
-    const youtubeiTranscript = await this.extractTranscriptWithYoutubeiJs(videoId);
-    if (youtubeiTranscript) {
-      this.logger.debug(`[${videoId}] Transcript extracted via youtube-transcript`);
-      return { text: youtubeiTranscript };
-    }
-
-    // 2차: yt-dlp로 자막 추출 폴백 (Circuit Breaker 확인)
-    if (this.isYtDlpAvailable()) {
-      this.logger.debug(`[${videoId}] youtube-transcript failed, trying yt-dlp`);
-      const transcript = await this.extractTranscriptWithYtDlp(videoId);
-      if (transcript) {
-        return { text: transcript };
+  async getTranscript(videoId: string): Promise<TranscriptResult> {
+    const id = extractVideoId(videoId);
+    if (!id) throw new Error('Invalid video ID');
+    const recent = this.recentTranscripts.get(id);
+    if (recent && recent.expires > Date.now()) return recent.result;
+    const pending = this.transcriptRequests.get(id);
+    if (pending) return pending;
+    const task = this.transcriptQueue.then(async () => {
+      if (Date.now() >= this.transcriptRetryAt) {
+        const wait = this.nextTranscriptAt - Date.now();
+        if (wait > 0) await delay(wait);
+        this.nextTranscriptAt = Date.now() + PROACTIVE_DELAY_MS;
       }
-    } else {
-      this.logger.debug(`[${videoId}] Circuit open, skipping yt-dlp transcript extraction`);
+      const result = await this.readTranscript(id);
+      if (result.text) {
+        if (this.recentTranscripts.size >= 256) this.recentTranscripts.delete(this.recentTranscripts.keys().next().value!);
+        this.recentTranscripts.set(id, { result, expires: Date.now() + 10 * 60_000 });
+      }
+      return result;
+    });
+    this.transcriptQueue = task.then(() => undefined, () => undefined);
+    this.transcriptRequests.set(id, task);
+    try {
+      return await task;
+    } finally {
+      this.transcriptRequests.delete(id);
     }
+  }
 
-    return null;
+  private async readTranscript(id: string): Promise<TranscriptResult> {
+    if (Date.now() < this.transcriptRetryAt) return { text: '', failure: 'cooldown' };
+    try {
+      const track = this.captionTracks.get(id);
+      if (track) {
+        this.captionTracks.delete(id);
+        const text = await this.readCaptionTrack(track);
+        if (text?.text) return { ...text, text: text.text.substring(0, this.maxTranscriptLength) };
+      }
+      const text = await this.extractTranscriptWithYoutubeTranscript(id);
+      if (text?.text) return { ...text, text: text.text.substring(0, this.maxTranscriptLength) };
+      if (!this.isYtDlpAvailable()) return { text: '', failure: 'cooldown' };
+      const fallback = await this.extractTranscriptWithYtDlp(id);
+      if (fallback?.text) return fallback;
+    } catch (error) {
+      const message = (error as Error).message || '';
+      const limited = isRateLimitError(error as Error);
+      const login = /sign in to confirm|not a bot|captcha/i.test(message);
+      if (limited || login) {
+        this.transcriptRetryAt = Math.max(this.transcriptRetryAt, Date.now() + CIRCUIT_BREAKER_CONFIG.cooldownMs);
+        const failure = login ? 'login_required' : 'rate_limited';
+        this.logger.warn(`[${id}] Transcript deferred: ${failure}`);
+        return { text: '', failure };
+      }
+    }
+    this.logger.debug(`[${id}] Transcript could not be confirmed`);
+    return { text: '', failure: 'unconfirmed' };
+  }
+
+  private async readCaptionTrack(raw: string): Promise<TranscriptResult | null> {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || !['www.youtube.com', 'youtube.com'].includes(url.hostname)
+        || url.pathname !== '/api/timedtext') return null;
+    url.searchParams.set('fmt', 'vtt');
+    const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) }).catch(() => null);
+    if (!res) return null;
+    if (res.status === 429) {
+      const retry = res.headers.get('retry-after');
+      if (retry) {
+        const when = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+        if (Number.isFinite(when)) this.transcriptRetryAt = Math.max(this.transcriptRetryAt, when);
+      }
+      await res.body?.cancel();
+      throw new Error('HTTP 429');
+    }
+    if (!res.ok) { await res.body?.cancel(); return null; }
+    const body = await res.text();
+    return body.trimStart().startsWith('WEBVTT') && body.includes('-->') ? this.parseVtt(body) : null;
   }
 
   async getVideoInfoWithTranscript(videoId: string): Promise<YouTubeVideoInfo> {
@@ -441,7 +511,9 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
     if (!info.transcript) {
       const transcriptResult = await this.getTranscript(videoId);
       if (transcriptResult) {
-        info.transcript = transcriptResult.text;
+        info.transcriptFailure = transcriptResult.failure;
+        info.transcript = transcriptResult.text || undefined;
+        info.endingTranscript = transcriptResult.endingText;
       }
     }
     return info;
@@ -502,8 +574,9 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
   private async execYtDlpWithRetry(
     command: string,
     options: { timeout: number; maxBuffer?: number },
+    maxRetries = RATE_LIMIT_RETRY_CONFIG.maxRetries,
   ): Promise<{ stdout: string; stderr: string }> {
-    const { maxRetries, baseDelayMs, maxDelayMs } = RATE_LIMIT_RETRY_CONFIG;
+    const { baseDelayMs, maxDelayMs } = RATE_LIMIT_RETRY_CONFIG;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
@@ -550,7 +623,7 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
       );
 
       const ytdlpData: YtDlpOutput = JSON.parse(stdout);
-      let transcript = '';
+      let transcript: TranscriptResult | null = null;
       const vttPath = `${outputPath}.ko.vtt`;
 
       if (fs.existsSync(vttPath)) {
@@ -593,9 +666,8 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
         channelId: ytdlpData.channel_id || '',
         channelTitle: ytdlpData.channel || ytdlpData.uploader || '',
         thumbnail: ytdlpData.thumbnail || '',
-        transcript: transcript
-          ? transcript.substring(0, this.maxTranscriptLength)
-          : undefined,
+        endingTranscript: transcript?.endingText,
+        transcript: transcript?.text.substring(0, this.maxTranscriptLength),
         viewCount: ytdlpData.view_count,
         likeCount: ytdlpData.like_count,
         isShorts,
@@ -620,41 +692,58 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
     }
   }
 
-  private parseVttFile(filePath: string): string {
+  private parseVttFile(filePath: string): TranscriptResult | null {
     try {
       const content = fs.readFileSync(filePath, 'utf-8');
-      const lines = content.split('\n');
-      const textLines: string[] = [];
-      const seenTexts = new Set<string>();
-
-      for (const line of lines) {
-        if (
-          line.startsWith('WEBVTT') ||
-          line.startsWith('Kind:') ||
-          line.startsWith('Language:') ||
-          line.includes('-->') ||
-          line.trim() === '' ||
-          line.match(/^\d{2}:\d{2}/)
-        ) {
-          continue;
-        }
-
-        const cleanText = line
-          .replace(/<[^>]+>/g, '')
-          .replace(/align:start position:\d+%/g, '')
-          .trim();
-
-        if (cleanText && !seenTexts.has(cleanText)) {
-          seenTexts.add(cleanText);
-          textLines.push(cleanText);
-        }
-      }
-
-      return textLines.join(' ').replace(/\s+/g, ' ').trim();
+      return this.parseVtt(content);
     } catch (error) {
       this.logger.debug(`VTT file parsing failed: ${(error as Error).message}`);
-      return '';
+      return null;
     }
+  }
+
+  useNativeCaption(id: string, lines: string[]): void {
+    const result = this.transcriptFromLines(lines);
+    result.text = result.text.substring(0, this.maxTranscriptLength);
+    this.recentTranscripts.set(id, {result, expires: Date.now()+10*60_000});
+  }
+
+  private transcriptFromLines(lines: string[]): TranscriptResult {
+    const join = (items: string[]) => items.join(' ').replace(/\s+/g, ' ').trim();
+    const chronological = lines.filter((line, index) => line !== lines[index - 1]);
+    return {
+      text: join([...new Set(lines)]),
+      endingText: join(chronological).slice(-14000),
+    };
+  }
+
+  private parseVtt(content: string): TranscriptResult {
+    const lines = content.split('\n');
+    const textLines: string[] = [];
+
+    for (const line of lines) {
+      if (
+        line.startsWith('WEBVTT') ||
+        line.startsWith('Kind:') ||
+        line.startsWith('Language:') ||
+        line.includes('-->') ||
+        line.trim() === '' ||
+        line.match(/^\d{2}:\d{2}/)
+      ) {
+        continue;
+      }
+
+      const cleanText = line
+        .replace(/<[^>]+>/g, '')
+        .replace(/align:start position:\d+%/g, '')
+        .trim();
+
+      if (cleanText) {
+        textLines.push(cleanText);
+      }
+    }
+
+    return this.transcriptFromLines(textLines);
   }
 
   private cleanupTempFiles(tmpDir: string, videoId: string): void {
@@ -688,9 +777,36 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
   ): Promise<YouTubeVideoInfo> {
     const youtube = await this.getYouTubeInstance();
     const info = await youtube.getInfo(videoId, { client });
+    return this.metadataFromPlayerInfo(videoId, info);
+  }
 
+  // The batch has just fetched the player response to check watch-page availability.
+  // Reuse complete metadata and the caption track for this same video.
+  usePlayabilityResponse(videoId: string, info: Awaited<ReturnType<Innertube['getBasicInfo']>>, capturedDate?: string): void {
+    if (info.basic_info?.id !== videoId || info.playability_status?.status !== 'OK') return;
+    const microformat = info.page[0].microformat;
+    const uploadedAt = (microformat && 'upload_date' in microformat
+      ? microformat.upload_date : undefined) || capturedDate;
+    const metadata = this.metadataFromPlayerInfo(videoId, info);
+    if (!this.getMissingRequiredFields(metadata).length && metadata.description &&
+        typeof uploadedAt === 'string' && uploadedAt) {
+      metadata.publishedAt = uploadedAt;
+      if (this.recentMetadata.size >= 256) this.recentMetadata.delete(this.recentMetadata.keys().next().value!);
+      this.recentMetadata.set(videoId, { result: metadata, expires: Date.now()+10*60_000 });
+    }
+  }
+
+  private metadataFromPlayerInfo(videoId: string, info: Awaited<ReturnType<Innertube['getBasicInfo']>>): YouTubeVideoInfo {
     if (!info.basic_info) {
       throw new Error(`Video not found: ${videoId}`);
+    }
+
+    const tracks = info.captions?.caption_tracks || [];
+    const track = ['ko', 'en'].map(lang => tracks.find(t => t.language_code === lang && !t.kind)
+      || tracks.find(t => t.language_code === lang)).find(Boolean) || tracks[0];
+    if (track?.base_url) {
+      if (this.captionTracks.size >= 512) this.captionTracks.delete(this.captionTracks.keys().next().value!);
+      this.captionTracks.set(videoId, track.base_url);
     }
 
     const basicInfo = info.basic_info as any;
@@ -713,6 +829,7 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
     return {
       id: videoId,
       title,
+      keywords: Array.isArray(basicInfo.keywords) ? basicInfo.keywords.filter((tag: unknown) => typeof tag === 'string') : [],
       description: basicInfo.description || basicInfo.short_description || '',
       duration,
       publishedAt:
@@ -776,15 +893,15 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
     return result;
   }
 
-  private async extractTranscriptWithYtDlp(videoId: string): Promise<string> {
+  private async extractTranscriptWithYtDlp(videoId: string): Promise<TranscriptResult | null> {
     const tmpDir = os.tmpdir();
     const outputPath = path.join(tmpDir, `yt-transcript-${videoId}`);
 
     try {
       const cookiesFlag = this.getCookiesFlag();
       await this.execYtDlpWithRetry(
-        `yt-dlp ${cookiesFlag} ${YT_DLP_RATE_LIMIT_OPTIONS} --write-auto-subs --sub-lang ko --sub-format vtt --skip-download -o "${outputPath}" "https://www.youtube.com/watch?v=${videoId}"`,
-        { timeout: 60000 },
+        `yt-dlp ${cookiesFlag} ${YT_DLP_RATE_LIMIT_OPTIONS} --write-subs --write-auto-subs --sub-lang ko --sub-format vtt --skip-download -o "${outputPath}" "https://www.youtube.com/watch?v=${videoId}"`,
+        { timeout: 60000 }, 0,
       );
 
       const vttPath = `${outputPath}.ko.vtt`;
@@ -803,11 +920,10 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
         return transcript;
       }
 
-      return '';
+      return null;
     } catch (error) {
-      this.logger.debug(`Transcript extraction failed for ${videoId}: ${(error as Error).message}`);
       this.cleanupTranscriptFiles(tmpDir, videoId);
-      return '';
+      throw error;
     }
   }
 
@@ -825,103 +941,19 @@ export class YouTubeExtractorAdapter implements IYouTubeExtractorPort, OnModuleI
   /**
    * youtube-transcript 패키지를 사용한 자막 추출 (IP 차단에 강함)
    */
-  private async extractTranscriptWithYoutubeTranscript(videoId: string): Promise<string> {
-    // 1차: 한국어 자막 시도
-    try {
-      const transcriptItems = await YoutubeTranscript.fetchTranscript(videoId, {
-        lang: 'ko',
-      });
-
-      if (transcriptItems && transcriptItems.length > 0) {
-        const textLines: string[] = [];
-        const seenTexts = new Set<string>();
-
-        for (const item of transcriptItems) {
-          const text = (item.text || '').replace(/<[^>]+>/g, '').trim();
-          if (text && !seenTexts.has(text)) {
-            seenTexts.add(text);
-            textLines.push(text);
-          }
-        }
-
-        const result = textLines.join(' ').replace(/\s+/g, ' ').trim();
-        if (result) {
-          this.logger.debug(`[${videoId}] youtube-transcript (ko) extracted: ${result.length} chars`);
-          return result.substring(0, this.maxTranscriptLength);
-        }
+  private async extractTranscriptWithYoutubeTranscript(videoId: string): Promise<TranscriptResult | null> {
+    for (const lang of ['ko', 'en', undefined]) {
+      try {
+        const items = await YoutubeTranscript.fetchTranscript(videoId, lang ? { lang } : undefined);
+        const lines = items.map(item => (item.text || '').replace(/<[^>]+>/g, '').trim()).filter(Boolean);
+        if (lines.length) return this.transcriptFromLines(lines);
+        break;
+      } catch (error) {
+        if (isRateLimitError(error as Error) || /captcha|not a bot/i.test((error as Error).message)) throw error;
+        if (!(error instanceof YoutubeTranscriptNotAvailableLanguageError)) break;
       }
-    } catch (error) {
-      this.logger.debug(`[${videoId}] youtube-transcript (ko) failed: ${(error as Error).message}`);
     }
-
-    // 2차: 영어 자막 시도
-    try {
-      const transcriptItems = await YoutubeTranscript.fetchTranscript(videoId, {
-        lang: 'en',
-      });
-
-      if (transcriptItems && transcriptItems.length > 0) {
-        const textLines: string[] = [];
-        const seenTexts = new Set<string>();
-
-        for (const item of transcriptItems) {
-          const text = (item.text || '').replace(/<[^>]+>/g, '').trim();
-          if (text && !seenTexts.has(text)) {
-            seenTexts.add(text);
-            textLines.push(text);
-          }
-        }
-
-        const result = textLines.join(' ').replace(/\s+/g, ' ').trim();
-        if (result) {
-          this.logger.debug(`[${videoId}] youtube-transcript (en) extracted: ${result.length} chars`);
-          return result.substring(0, this.maxTranscriptLength);
-        }
-      }
-    } catch (error) {
-      this.logger.debug(`[${videoId}] youtube-transcript (en) failed: ${(error as Error).message}`);
-    }
-
-    // 3차: 언어 지정 없이 기본 자막 시도
-    try {
-      const transcriptItems = await YoutubeTranscript.fetchTranscript(videoId);
-
-      if (transcriptItems && transcriptItems.length > 0) {
-        const textLines: string[] = [];
-        const seenTexts = new Set<string>();
-
-        for (const item of transcriptItems) {
-          const text = (item.text || '').replace(/<[^>]+>/g, '').trim();
-          if (text && !seenTexts.has(text)) {
-            seenTexts.add(text);
-            textLines.push(text);
-          }
-        }
-
-        const result = textLines.join(' ').replace(/\s+/g, ' ').trim();
-        if (result) {
-          this.logger.debug(`[${videoId}] youtube-transcript (default) extracted: ${result.length} chars`);
-          return result.substring(0, this.maxTranscriptLength);
-        }
-      }
-    } catch (error) {
-      this.logger.debug(`[${videoId}] youtube-transcript (default) failed: ${(error as Error).message}`);
-    }
-
-    return '';
-  }
-
-  /**
-   * yt-dlp 실패 시 폴백으로 사용하는 자막 추출
-   */
-  private async extractTranscriptWithYoutubeiJs(videoId: string): Promise<string> {
-    const result = await this.extractTranscriptWithYoutubeTranscript(videoId);
-    if (result) {
-      this.logger.log(`[${videoId}] Transcript extracted via youtube-transcript: ${result.length} chars`);
-      return result;
-    }
-    this.logger.debug(`[${videoId}] All transcript extraction methods failed`);
-    return '';
+    return null;
   }
 
   async getChannelVideos(

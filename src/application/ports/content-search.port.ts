@@ -46,6 +46,8 @@ export interface PersonInfo {
 export interface ContentDetails {
   id: number;
   tagline?: string;
+  englishOverview?: string;
+  aliases?: string[];
   backdropPath?: string;
   releaseDate?: string;
   genreIds?: number[];
@@ -56,6 +58,9 @@ export interface ContentDetails {
   originCountry?: string[];
   directors?: PersonInfo[];
   mainCast?: PersonInfo[];
+  characters?: string[];
+  seasonNumbers?: number[];
+  completedSingleSeasonEpisodeCount?: number;
 }
 
 /**
@@ -98,7 +103,7 @@ export interface IContentSearchPort {
   /**
    * 영화만 검색
    */
-  searchMovies(query: string): Promise<ContentSearchResult[]>;
+  searchMovies(query: string, year?: string): Promise<ContentSearchResult[]>;
 
   /**
    * TV만 검색
@@ -118,6 +123,8 @@ export interface IContentSearchPort {
   /**
    * 콘텐츠 상세 정보 조회 (tagline 등)
    */
+  getEpisodeOverview(seriesId: number, season: number, episode: number): Promise<string>;
+
   getDetails(id: number, type: ContentTypeValue): Promise<ContentDetails>;
 
   /**
