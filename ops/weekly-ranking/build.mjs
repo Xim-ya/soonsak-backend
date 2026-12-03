@@ -72,7 +72,7 @@ function evidence(v) {
   if (!["confirmed", "pending"].includes(v.status) || !/^[\w-]{11}$/.test(v.id))
     return false;
   if (
-    /예고편|트레일러|티저|클립|명장면|뮤직비디오|프리뷰|루머|유출|예측|촬영\s*중단|개봉\s*전|시즌\s*\d+\s*예상|preview|trailer|teaser|\bclip\b|#shorts/i.test(
+    /예고편|트레일러|티저|클립|명장면|뮤직비디오|(?:슈트|수트|코스튬|무기|이스터에그|배우|캐릭터)\s*총정리|프리뷰|루머|유출|예측|촬영\s*중단|개봉\s*전|시즌\s*\d+\s*예상|preview|trailer|teaser|\bclip\b|#shorts/i.test(
       title,
     )
   )
@@ -155,9 +155,7 @@ async function run() {
         .map(([id]) => id)
         .sort();
       if (unavailable.length > checked.size / 2)
-        throw Error(
-          "Unusually high unavailability; retaining prior health",
-        );
+        throw Error("Unusually high unavailability; retaining prior health");
       if (JSON.stringify(unavailable) !== JSON.stringify(current.unavailable)) {
         await json(db + endpoint + "weekly_rankings?week_start=eq." + edition, {
           method: "PATCH",
@@ -231,10 +229,28 @@ async function run() {
         const release = d.release_date || d.first_air_date;
         if (!release) return;
         const k = key(c.content_type, c.id);
+        // Catalog mappings can point to the wrong sequel or an unrelated work.
+        // Pending mappings need an identifiable work title before promotion.
+        const compact = (text) =>
+          (text ?? "")
+            .normalize("NFKC")
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}]/gu, "");
+        const names = [
+          c.title,
+          d.title,
+          d.name,
+          d.original_title,
+          d.original_name,
+        ]
+          .map(compact)
+          .filter((x) => x.length >= 2);
         const releasedVideos = groups
           .get(k)
           .filter(
             (v) =>
+              (v.status === "confirmed" ||
+                names.some((name) => compact(v.title).includes(name))) &&
               v.uploaded_at &&
               v.uploaded_at.slice(0, 10) >= release &&
               v.uploaded_at.slice(0, 10) <=
