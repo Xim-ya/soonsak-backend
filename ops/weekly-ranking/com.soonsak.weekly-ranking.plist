@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>Label</key><string>com.soonsak.weekly-ranking</string>
 <key>WorkingDirectory</key><string>/Users/ximya/soonsak/reboot/soonsak-backend</string>
-<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>--env-file=.env</string><string>ops/weekly-ranking/build.mjs</string><string>--publish</string></array>
+<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>--env-file=.env</string><string>/Users/ximya/Library/Application Support/Soonsak/weekly-ranking/build.mjs</string><string>--publish</string></array>
 <key>StartCalendarInterval</key><dict><key>Minute</key><integer>0</integer></dict>
 <key>RunAtLoad</key><true/>
 <key>StandardOutPath</key><string>/Users/ximya/soonsak/reboot/soonsak-backend/logs/weekly-ranking.log</string>
