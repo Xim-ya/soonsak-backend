@@ -96,7 +96,7 @@ async function playable(ids) {
               id,
             { signal: AbortSignal.timeout(20000) },
           );
-          if (![200, 401, 404, 410].includes(res.status))
+          if (![200, 401, 403, 404, 410].includes(res.status))
             throw Error("YouTube oEmbed: " + res.status);
           checked.set(
             id,
@@ -154,9 +154,9 @@ async function run() {
         .filter(([, ok]) => !ok)
         .map(([id]) => id)
         .sort();
-      if (unavailable.length === checked.size)
+      if (unavailable.length > checked.size / 2)
         throw Error(
-          "All previously verified videos failed; retaining prior health",
+          "Unusually high unavailability; retaining prior health",
         );
       if (JSON.stringify(unavailable) !== JSON.stringify(current.unavailable)) {
         await json(db + endpoint + "weekly_rankings?week_start=eq." + edition, {
