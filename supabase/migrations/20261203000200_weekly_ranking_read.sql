@@ -19,6 +19,8 @@ language sql stable security definer set search_path='' as $$
     select v.id::text as id from jsonb_array_elements_text(r.item->'videos') with ordinality ids(id,pos)
     join public.catalog_videos v on v.id=ids.id and v.content_id=c.id and v.content_type=c.content_type
     where v.status in ('confirmed','pending') and not (ids.id=any(latest.unavailable))
+      -- Check current titles too: editorial extras are not full-work recaps.
+      and v.title !~* '(삭제[[:space:]]*장면|포스터[[:space:]]*(모음|총정리)|예고편|트레일러|티저|루머|유출|예측|trailer|teaser|preview)'
       and (not p_primary_only or v.is_primary) and (p_surface='search' or v.includes_ending is true)
     order by v.is_primary desc nulls last,ids.pos limit 1
   ) chosen
